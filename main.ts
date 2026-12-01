@@ -693,8 +693,119 @@ function solveCube(cube, nodeBudget, opts = {}) {
 
 // ------------------------------------------------------------------ driver
 // Reads every /input/<id>/cube.txt, writes /output/<id>/solution.txt.
-// NODES_PER_CUBE is the fixed work budget per cube (set by calibration).
-const NODES_PER_CUBE = 15000000;
+// Each cube is solved with the two-phase solver in THREE orientations
+// (three choices of the phase-2 axis: U/D, F/B, R/L) and the shortest
+// solution is kept. A whole-cube rotation is a facelet permutation plus a
+// colour relabelling back to canonical centres; a move on canonical face G
+// maps back to original face Rinv(G) with the same power (rotations
+// preserve orientation). The per-axis node budget is a fixed constant
+// (never the clock, never the environment), so two runs write identical
+// bytes. Total budget per cube is 3 x NODES_PER_AXIS = 15,000,000 nodes,
+// the same total as the v1 entry — only the distribution changed.
+// Corner slot positions (URF UFL ULB UBR DFR DLF DBL DRB), x=R+, y=U+, z=F+.
+const CORNER_POS = [
+  [1, 1, 1], [-1, 1, 1], [-1, 1, -1], [1, 1, -1],
+  [1, -1, 1], [-1, -1, 1], [-1, -1, -1], [1, -1, -1],
+];
+// Edge slot positions (UR UF UL UB DR DF DL DB FR FL BL BR).
+const EDGE_POS = [
+  [1, 1, 0], [0, 1, 1], [-1, 1, 0], [0, 1, -1],
+  [1, -1, 0], [0, -1, 1], [-1, -1, 0], [0, -1, -1],
+  [1, 0, 1], [-1, 0, 1], [-1, 0, -1], [1, 0, -1],
+];
+const NORMAL = { U: [0, 1, 0], R: [1, 0, 0], F: [0, 0, 1], D: [0, -1, 0], L: [-1, 0, 0], B: [0, 0, -1] };
+const FACE_OF_NORMAL = { '0,1,0': 'U', '1,0,0': 'R', '0,0,1': 'F', '0,-1,0': 'D', '-1,0,0': 'L', '0,0,-1': 'B' };
+const key3 = (v) => `${v[0]},${v[1]},${v[2]}`;
+// Rotations (right-hand rule). RX: about the R axis, U->F->D->B->U.
+// RZ: about the F axis, U->R->D->L->U. ID: identity.
+const ID = (v) => [v[0], v[1], v[2]];
+const RX = (v) => [v[0], -v[2], v[1]];
+const RX_INV = (v) => [v[0], v[2], -v[1]];
+const RZ = (v) => [v[1], -v[0], v[2]];
+const RZ_INV = (v) => [-v[1], v[0], v[2]];
+// For each facelet: which cubie sticker it is (kind 0=corner, 1=edge, 2=centre).
+const FACELET_INFO = new Array(54);
+const FACELET_AT = [{}, {}];
+for (let i = 0; i < 8; i++) {
+  for (let k = 0; k < 3; k++) {
+    const p = CORNER_FACELET[i][k];
+    const n = NORMAL[CORNER_COLOR[i][k]];
+    FACELET_INFO[p] = { kind: 0, slot: i, normal: n };
+    FACELET_AT[0][`${i}:${key3(n)}`] = p;
+  }
+}
+for (let i = 0; i < 12; i++) {
+  for (let k = 0; k < 2; k++) {
+    const p = EDGE_FACELET[i][k];
+    const n = NORMAL[EDGE_COLOR[i][k]];
+    FACELET_INFO[p] = { kind: 1, slot: i, normal: n };
+    FACELET_AT[1][`${i}:${key3(n)}`] = p;
+  }
+}
+for (let f = 0; f < 6; f++) FACELET_INFO[9 * f + 4] = { kind: 2, slot: f, normal: NORMAL[FACES[f]] };
+const CORNER_SLOT_AT = {};
+const EDGE_SLOT_AT = {};
+CORNER_POS.forEach((p, i) => { CORNER_SLOT_AT[key3(p)] = i; });
+EDGE_POS.forEach((p, i) => { EDGE_SLOT_AT[key3(p)] = i; });
+// Facelet permutation for a rotation R: the sticker at p moves to perm[p].
+function faceletPerm(R) {
+  const perm = new Array(54);
+  for (let p = 0; p < 54; p++) {
+    const info = FACELET_INFO[p];
+    if (info.kind === 2) {
+      const n2 = R(info.normal);
+      perm[p] = 9 * FACE_I[FACE_OF_NORMAL[key3(n2)]] + 4;
+      continue;
+    }
+    const pos = info.kind === 0 ? CORNER_POS[info.slot] : EDGE_POS[info.slot];
+    const pos2 = R(pos);
+    const slot2 = info.kind === 0 ? CORNER_SLOT_AT[key3(pos2)] : EDGE_SLOT_AT[key3(pos2)];
+    const n2 = R(info.normal);
+    perm[p] = FACELET_AT[info.kind][`${slot2}:${key3(n2)}`];
+  }
+  return perm;
+}
+// A whole-cube rotation as a facelet-string transform in the canonical frame:
+// (1) spatial permutation, (2) colour relabelling by R so the centres read
+// U,R,F,D,L,B again (a rotation of a solved cube stays solved).
+function rotateCubeString(s, R) {
+  const perm = faceletPerm(R);
+  const relabel = {};
+  for (const f of FACES) relabel[f] = FACE_OF_NORMAL[key3(R(NORMAL[f]))];
+  const inv = new Array(54);
+  for (let p = 0; p < 54; p++) inv[perm[p]] = p;
+  const out = new Array(54);
+  for (let q = 0; q < 54; q++) out[q] = relabel[s[inv[q]]];
+  return out.join('');
+}
+// Map a move from the rotated frame back to the original frame: face
+// Rinv(f), same power.
+function mapMoveBack(m, Rinv) {
+  const f = (m / 3) | 0;
+  const n2 = Rinv(NORMAL[FACES[f]]);
+  return FACE_I[FACE_OF_NORMAL[key3(n2)]] * 3 + (m % 3);
+}
+const AXES = [
+  { name: 'UD', R: ID, Rinv: ID },
+  { name: 'FB', R: RX, Rinv: RX_INV },
+  { name: 'RL', R: RZ, Rinv: RZ_INV },
+];
+// Solve one cube in each of the three orientations, keep the shortest
+// mapped-back solution. Every mapped-back solution is checked against the
+// original cube before it is accepted.
+function solveMultiAxis(cube, nodesPerAxis) {
+  let best = null;
+  for (const a of AXES) {
+    const rotated = Cube.fromFacelets(rotateCubeString(cube.toFacelets(), a.R));
+    const { moves } = solveCube(rotated, nodesPerAxis);
+    if (moves === null) continue;
+    const mapped = moves.map((m) => mapMoveBack(m, a.Rinv));
+    if (!cube.clone().apply(mapped).isSolved()) continue; // safety; never fires
+    if (best === null || mapped.length < best.length) best = mapped;
+  }
+  return best;
+}
+const NODES_PER_AXIS = 5000000;
 
 // Driver: reads every /input/<id>/cube.txt, writes /output/<id>/solution.txt.
 // The work budget is a fixed constant (never the clock, never the environment),
@@ -706,7 +817,7 @@ for (const id of readdirSync(I).sort()) {
   const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const cube = Cube.fromFacelets(text);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const { moves } = solveCube(cube, NODES_PER_CUBE);
+  const moves = solveMultiAxis(cube, NODES_PER_AXIS);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
 }
